@@ -151,6 +151,6 @@ extension Session {
 
     private static func generic(_ t: String) -> Bool {
         let l = t.lowercased()
-        return l == "claude code" || l == "codex" || l.hasPrefix("~") || l.hasPrefix("/") || l.contains("@")
+        return l == "claude code" || l == "codex" || l == "antigravity" || l == "agy" || l.hasPrefix("~") || l.hasPrefix("/") || l.contains("@")
     }
 }

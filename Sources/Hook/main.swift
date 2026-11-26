@@ -72,9 +72,15 @@ msg["tty"] = tty
 msg["term"] = env["TERM_PROGRAM"]
 msg["bundle"] = env["__CFBundleIdentifier"]
 
+let jsonReply = agent == "antigravity" && !wait
+func finish() -> Never {
+    if jsonReply { FileHandle.standardOutput.write(Data("{}\n".utf8)) }
+    exit(0)
+}
+
 let path = (env["TOPNOTCHERS_HOME"] ?? NSHomeDirectory() + "/.topnotchers") + "/topnotchers.sock"
 let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-guard fd >= 0 else { exit(0) }
+guard fd >= 0 else { finish() }
 var addr = sockaddr_un()
 addr.sun_family = sa_family_t(AF_UNIX)
 withUnsafeMutableBytes(of: &addr.sun_path) { buf in
@@ -85,11 +91,11 @@ withUnsafeMutableBytes(of: &addr.sun_path) { buf in
 let connected = withUnsafePointer(to: &addr) {
     $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
 }
-guard connected == 0 else { exit(0) }
+guard connected == 0 else { finish() }
 var one: Int32 = 1
 setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 
-guard var data = try? JSONSerialization.data(withJSONObject: msg) else { exit(0) }
+guard var data = try? JSONSerialization.data(withJSONObject: msg) else { finish() }
 data.append(10)
 data.withUnsafeBytes { raw in
     var off = 0
@@ -111,4 +117,4 @@ if wait {
     FileHandle.standardOutput.write(out)
 }
 close(fd)
-exit(0)
+finish()

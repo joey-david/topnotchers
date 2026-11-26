@@ -12,18 +12,20 @@ final class Sprite {
     let anims: [Anim: [(frame: Int, ms: Double)]]
     /// Playback slowdown applied to every frame duration.
     let tempo: Double
+    /// Extra display scale on top of the default sizing.
+    let scale: CGFloat
     /// Opaque bounds of the resting pose in unit frame coordinates (y from the top),
     /// so every mascot can be sized and centred by its body rather than its canvas.
     private(set) var body = CGRect(x: 0, y: 0, width: 1, height: 1)
 
-    init(image: CGImage, frameCount: Int, pixelated: Bool, tempo: Double = 1, anims: [Anim: [(frame: Int, ms: Double)]]) {
-        self.image = image; self.frameCount = frameCount; self.pixelated = pixelated; self.tempo = tempo; self.anims = anims
+    init(image: CGImage, frameCount: Int, pixelated: Bool, tempo: Double = 1, scale: CGFloat = 1, anims: [Anim: [(frame: Int, ms: Double)]]) {
+        self.image = image; self.frameCount = frameCount; self.pixelated = pixelated; self.tempo = tempo; self.scale = scale; self.anims = anims
         body = measure(anims[.idle]?.first?.frame ?? 0)
     }
 
     var aspect: CGFloat { CGFloat(image.width) / CGFloat(frameCount) / CGFloat(image.height) }
     /// Relative display size, so a round pet and a boxy crab read as the same size.
-    var weight: CGFloat { pixelated ? 0.84 : 1.15 }
+    var weight: CGFloat { (pixelated ? 0.84 : 1.15) * scale }
     /// Width over height of the body, in points.
     var bodyAspect: CGFloat { body.width * aspect / body.height }
 
@@ -67,6 +69,8 @@ enum SpriteLibrary {
         let s: Sprite
         if name == "clawd" || name.isEmpty {
             s = PixelPet.make(color: name == "clawd" ? (NSColor(hex: a.color) ?? NSColor(hex: "#D77757")!) : a.tint)
+        } else if name == "antigravity" {
+            s = AntigravityPet.make(color: NSColor(hex: a.color) ?? NSColor(hex: "#7AA2F7")!)
         } else {
             s = url(for: name).flatMap(PetAtlas.load) ?? PixelPet.make(color: a.tint)
         }
@@ -93,7 +97,7 @@ enum SpriteLibrary {
 
     static func available() -> [String] {
         let fm = FileManager.default
-        var names = ["clawd"]
+        var names = ["clawd", "antigravity"]
         names += ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
             .filter { $0.hasSuffix(".webp") || $0.hasSuffix(".png") }
             .map { ($0 as NSString).deletingPathExtension }.sorted()
@@ -300,5 +304,129 @@ enum PixelPet {
             anims[anim] = seq
         }
         return Sprite(image: ctx.makeImage()!, frameCount: total, pixelated: true, anims: anims)
+    }
+}
+
+/// Antigravity's mascot: the "A" from the `agy` CLI's welcome screen, pixel for pixel and
+/// colour for colour (its half-block art read as a 12×10 grid), set hovering, like Clawd.
+enum AntigravityPet {
+    struct Pose {
+        var dy = 0            // pixels above the lowest hover
+        var height = 0        // -1 crouched, 1 stretched
+        var lean = 0          // head shifted sideways, in pixels
+        var step = 0          // -1 left foot tucked, 1 right foot tucked
+        var slump = false     // melted low
+        var sat: CGFloat = 1
+        var dim: CGFloat = 1
+    }
+
+    private static let W = 16, H = 18, px = 4
+
+    /// The logo, top row first; "......" is empty.
+    private static let logo = [
+        "...... ...... ...... ...... ...... F2922E F07236 ...... ...... ...... ...... ......",
+        "...... ...... ...... ...... DBB131 F6912E F37337 F0583B ...... ...... ...... ......",
+        "...... ...... ...... 9EC345 B5B43E E2993D F67A34 F86A35 EF5442 ...... ...... ......",
+        "...... ...... ...... 86C64E 75B45E CC954D EF7947 E16652 E14F59 ...... ...... ......",
+        "...... ...... 7CC251 71C25C 5CA98F 5C91B3 8373B0 746FC3 995DA8 9C5B97 ...... ......",
+        "...... ...... 80C654 54B881 4097DE ...... ...... 4A7EE4 706ECE 8F64B4 ...... ......",
+        "...... ...... 61C37D 43AEAB ...... ...... ...... ...... 4A80EA 6C73D8 ...... ......",
+        "...... 6DC694 62BAD5 47A8DC ...... ...... ...... ...... 3D89FB 4A81F0 6579E1 ......",
+        "...... 6BC7A3 64B6F6 ...... ...... ...... ...... ...... ...... 3886FB 4881F4 ......",
+        "67B9F4 64B6F6 ...... ...... ...... ...... ...... ...... ...... ...... 3883F9 3D85FC",
+    ]
+    private static let cells: [[(CGFloat, CGFloat, CGFloat)?]] = logo.map { line in
+        line.split(separator: " ").map { h in
+            guard let v = UInt32(h, radix: 16) else { return nil }
+            return (CGFloat(v >> 16 & 255) / 255, CGFloat(v >> 8 & 255) / 255, CGFloat(v & 255) / 255)
+        }
+    }
+
+    /// Filled pixels as (column, row from the top, colour), feet on row `H - 2 - dy`.
+    private static func pixels(_ p: Pose) -> [(Int, Int, (CGFloat, CGFloat, CGFloat))] {
+        var rows = Array(cells.indices)
+        if p.slump { rows = [0, 2, 4, 6, 8, 9] }
+        else if p.height < 0 { rows.remove(at: 3) }
+        else if p.height > 0 { rows.insert(2, at: 2) }
+        let width = cells[0].count, x0 = (W - width) / 2, top = H - 2 - p.dy - (rows.count - 1)
+        var out: [(Int, Int, (CGFloat, CGFloat, CGFloat))] = []
+        for (r, src) in rows.enumerated() {
+            let dx = !p.slump && r < 4 ? p.lean : 0
+            let feet = r == rows.count - 1
+            for (c, cell) in cells[src].enumerated() {
+                guard let rgb = cell else { continue }
+                if feet && ((p.step < 0 && c < width / 2) || (p.step > 0 && c >= width / 2)) { continue }
+                out.append((x0 + c + dx, top + r, rgb))
+            }
+        }
+        return out
+    }
+
+    static func make(color: NSColor) -> Sprite {
+        typealias F = (Pose, Double)
+        func P(_ f: (inout Pose) -> Void) -> Pose { var p = Pose(); f(&p); return p }
+
+        // Weightless bob.
+        let idle: [F] = [(P { $0.dy = 1 }, 1100), (P { $0.dy = 2 }, 700), (P { $0.dy = 1 }, 1100), (P { $0.dy = 0 }, 700)]
+
+        // Pedalling the air, bobbing with each stroke.
+        var working: [F] = []
+        for i in 0..<8 { working.append((P { $0.dy = 1 + i % 2; $0.step = i % 2 == 0 ? -1 : 1 }, 190)) }
+
+        // Hopping and rocking for attention.
+        let question: [F] = [(P { $0.dy = 3; $0.height = 1; $0.lean = -1 }, 260), (P { $0.height = -1 }, 220),
+                             (P { $0.dy = 3; $0.height = 1; $0.lean = 1 }, 260), (P { $0.height = -1 }, 220),
+                             (P { $0.dy = 3; $0.height = 1; $0.lean = -1 }, 260), (P { $0.dy = 1 }, 1000)]
+
+        // Crouch, rise a pixel at a time easing into the top, wiggle, ease back down.
+        // Frames stay ≥90ms: the track plays at no more than 12 fps.
+        let done: [F] = [(P { $0.height = -1 }, 160),
+                         (P { $0.dy = 1; $0.height = 1 }, 90), (P { $0.dy = 2; $0.height = 1 }, 90),
+                         (P { $0.dy = 3 }, 90), (P { $0.dy = 4 }, 100), (P { $0.dy = 5 }, 120), (P { $0.dy = 6 }, 160),
+                         (P { $0.dy = 6; $0.lean = -1 }, 150), (P { $0.dy = 6; $0.lean = 1 }, 150), (P { $0.dy = 6 }, 140),
+                         (P { $0.dy = 5 }, 130), (P { $0.dy = 4 }, 110), (P { $0.dy = 3 }, 100),
+                         (P { $0.dy = 2 }, 100), (P { $0.dy = 1 }, 120), (P { $0.height = -1 }, 130),
+                         (P { $0.dy = 1 }, 500)]
+
+        // Gravity switches back on: a drop, a wobble, then it sits greyed. Played once.
+        let interrupted: [F] = [(P { $0.dy = 3; $0.height = 1 }, 200),
+                                (P { $0.height = -1; $0.lean = 1 }, 160),
+                                (P { $0.dy = 1; $0.lean = -1 }, 180),
+                                (P { $0.height = -1 }, 360),
+                                (P { $0.height = -1; $0.sat = 0.5 }, 1)]
+
+        // Out of fuel: colour drains, it sinks and slumps. Played once.
+        let limited: [F] = [(P { $0.dy = 1; $0.sat = 0.75 }, 400),
+                            (P { $0.sat = 0.5 }, 380),
+                            (P { $0.height = -1; $0.sat = 0.3; $0.dim = 0.85 }, 300),
+                            (P { $0.slump = true; $0.sat = 0.12; $0.dim = 0.7 }, 1)]
+
+        // Hovering low and slow: a job is running elsewhere.
+        let waiting: [F] = [(P { $0.height = -1 }, 1500), (P { $0.dy = 1; $0.height = -1 }, 1500)]
+
+        let all: [(Anim, [F])] = [(.idle, idle), (.working, working), (.question, question), (.done, done),
+                                  (.interrupted, interrupted), (.limited, limited), (.waiting, waiting)]
+        let total = all.reduce(0) { $0 + $1.1.count }
+        let fw = W * px, fh = H * px
+        let ctx = CGContext(data: nil, width: fw * total, height: fh, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        var anims: [Anim: [(frame: Int, ms: Double)]] = [:]
+        var i = 0
+        for (anim, frames) in all {
+            var seq: [(frame: Int, ms: Double)] = []
+            for (pose, ms) in frames {
+                for (c, r, (cr, cg, cb)) in pixels(pose) {
+                    let l = 0.30 * cr + 0.59 * cg + 0.11 * cb, m = { (v: CGFloat) in l + (v - l) * pose.sat }
+                    ctx.setFillColor(CGColor(srgbRed: m(cr), green: m(cg), blue: m(cb), alpha: pose.dim))
+                    ctx.fill(CGRect(x: i * fw + c * px, y: (H - 1 - r) * px, width: px, height: px))
+                }
+                seq.append((i, ms))
+                i += 1
+            }
+            anims[anim] = seq
+        }
+        // Pixel sprites are drawn at 0.84 weight.
+        return Sprite(image: ctx.makeImage()!, frameCount: total, pixelated: true, scale: 1.14, anims: anims)
     }
 }

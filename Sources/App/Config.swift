@@ -33,6 +33,7 @@ struct Config: Codable {
 
     static let initial = Config(agents: [
         AgentConfig(id: "claude", name: "Claude", side: .left, sprite: "clawd", color: "#D77757"),
+        AgentConfig(id: "antigravity", name: "Antigravity", side: .left, sprite: "antigravity", color: "#7AA2F7"),
         AgentConfig(id: "codex", name: "Codex", side: .right, sprite: "codex", color: "#9DB8FF",
                     url: "codex://threads/{session}", app: "com.openai.codex"),
     ], doneLinger: 1200, menuBarIcon: true, launchAtLogin: true)

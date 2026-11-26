@@ -52,3 +52,27 @@ def merge(path, agent, plan):
 merge(os.path.expanduser('~/.claude/settings.json'), 'claude', CLAUDE)
 if os.path.isdir(os.path.expanduser('~/.codex')):
     merge(os.path.expanduser('~/.codex/hooks.json'), 'codex', CODEX)
+
+AGY_DIR = os.path.expanduser('~/.gemini/config')
+if os.path.isdir(AGY_DIR):
+    agy_path = os.path.join(AGY_DIR, 'hooks.json')
+    data = {}
+    if os.path.exists(agy_path):
+        with open(agy_path) as f:
+            data = json.load(f)
+        if not os.path.exists(agy_path + '.bak-topnotchers'):
+            shutil.copy2(agy_path, agy_path + '.bak-topnotchers')
+    cmd = {'type': 'command', 'command': f'{HOOK} --agent antigravity'}
+    # Omit PreToolUse: Antigravity's PreToolUse is fail-closed and requires an explicit decision.
+    data['topnotchers'] = {
+        'SessionStart': [cmd],
+        'PreInvocation': [cmd],
+        'PostToolUse': [{'matcher': '*', 'hooks': [cmd]}],
+        'Stop': [cmd],
+    }
+    tmp = agy_path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(data, f, indent=2)
+        f.write('\n')
+    os.replace(tmp, agy_path)
+    print('hooks:', agy_path)

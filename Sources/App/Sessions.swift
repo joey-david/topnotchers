@@ -161,15 +161,16 @@ final class SessionStore {
         let agent = msg["agent"] as? String ?? "agent"
         guard config.ensure(agent) != nil else { return conn.respond("") }
         let p = msg["payload"] as? [String: Any] ?? [:]
-        let event = p["hook_event_name"] as? String ?? msg["event"] as? String ?? ""
+        let event = p["hook_event_name"] as? String ?? p["hookEventName"] as? String ?? msg["event"] as? String ?? ""
         let pid = Int32(msg["pid"] as? Int ?? 0)
-        let sid = p["session_id"] as? String ?? msg["session"] as? String ?? "pid\(pid)"
+        let sid = p["session_id"] as? String ?? p["conversationId"] as? String ?? msg["session"] as? String ?? "pid\(pid)"
         let key = agent + "/" + sid
         let emitted = msg["state"] as? String
         Self.debug("\(agent) \(event) \(sid) wait=\(msg["wait"] as? Bool ?? false) term=\(msg["term"] as? String ?? "-") bundle=\(msg["bundle"] as? String ?? "-")")
 
+        let transcriptPath = p["transcript_path"] as? String ?? p["transcriptPath"] as? String
         if sessions[key] == nil, !ignored.contains(key) {
-            let meta = Self.threadMeta(p["transcript_path"] as? String)
+            let meta = Self.threadMeta(transcriptPath)
             if meta.source == "guardian_review" { ignored.insert(key) } else { pendingMeta[key] = (meta.parent, meta.app) }
         }
         if (p["prompt"] as? String)?.hasPrefix("The following is the Codex agent history") == true {
@@ -177,8 +178,11 @@ final class SessionStore {
             if sessions[key] != nil { remove(key); changed() }
         }
         if ignored.contains(key) { return conn.respond("") }
+        let toolCall = p["toolCall"] as? [String: Any]
+        let toolName = p["tool_name"] as? String ?? toolCall?["name"] as? String
+        let toolInput = p["tool_input"] ?? toolCall?["args"]
         // The bare PreToolUse hook fires for AskUserQuestion too, beside the waiting one that shows it.
-        if event == "PreToolUse", msg["wait"] as? Bool != true, p["tool_name"] as? String == "AskUserQuestion" { return conn.respond("") }
+        if event == "PreToolUse", msg["wait"] as? Bool != true, toolName == "AskUserQuestion" { return conn.respond("") }
 
         if event == "SessionEnd" || emitted == "end" {
             remove(key)
@@ -198,7 +202,8 @@ final class SessionStore {
             s.terminalID = owner.terminalID
             s.term = s.term ?? owner.term
         }
-        s.cwd = p["cwd"] as? String ?? msg["cwd"] as? String ?? s.cwd
+        let wsDir = (p["workspacePaths"] as? [String])?.first
+        s.cwd = p["cwd"] as? String ?? wsDir ?? msg["cwd"] as? String ?? s.cwd
         if pid > 1 {
             if s.inChatGPT { s.pid = Focus.pid(Focus.chatgpt) ?? pid } else if Procs.isSharedDaemon(pid) { adoptClient(s) } else { s.pid = pid }
             if s.hosted == nil { s.hosted = Procs.isBackgroundHosted(s.pid) }
@@ -207,7 +212,9 @@ final class SessionStore {
         s.tty = msg["tty"] as? String ?? s.tty
         s.term = msg["term"] as? String ?? s.term
         s.bundle = msg["bundle"] as? String ?? s.bundle
-        s.transcript = p["transcript_path"] as? String ?? s.transcript
+        s.transcript = transcriptPath ?? s.transcript
+        let prevPrompt = s.prompt
+        if let input = p["lastUserInput"] as? String, let line = Self.request(input) { s.prompt = line }
         s.updated = Date()
 
         var made: Pending?
@@ -224,24 +231,42 @@ final class SessionStore {
             s.toolRunning = nil
             if let text = p["prompt"] as? String, let line = Self.request(text) { s.prompt = line }
             if s.parent == nil { Focus.captureTerminal(s) }
+        case "PreInvocation":
+            let wasIdle = s.state != .working
+            let newPrompt = s.prompt != prevPrompt
+            s.state = .working
+            s.seen = true
+            s.reason = nil
+            s.limitResets = nil
+            s.toolRunning = nil
+            if wasIdle || newPrompt { s.action = nil }
+            if s.parent == nil { Focus.captureTerminal(s) }
         case "Notification":
             let type = p["notification_type"] as? String ?? ""
             if type == "permission_prompt" || type == "elicitation_dialog" { s.state = .question }
         case "PermissionRequest":
             s.state = .question
             if wait {
-                made = Pending(session: s, kind: .permission(tool: p["tool_name"] as? String ?? "tool",
-                                                             summary: Self.summarize(p["tool_input"])), conn: conn)
+                made = Pending(session: s, kind: .permission(tool: toolName ?? "tool",
+                                                             summary: Self.summarize(toolInput)), conn: conn)
             }
-        case "PreToolUse" where wait && p["tool_name"] as? String == "AskUserQuestion":
-            if let input = p["tool_input"] as? [String: Any], let qs = Self.questions(input) {
+        case "PreToolUse" where wait && toolName == "AskUserQuestion":
+            if let input = toolInput as? [String: Any], let qs = Self.questions(input) {
                 s.state = .question
                 made = Pending(session: s, kind: .ask(qs, input: input), conn: conn)
             }
         case "Stop", "Interrupt":
             s.toolRunning = nil
-            s.state = .done
-            s.seen = false
+            if let tr = p["terminationReason"] as? String, tr == "USER_CANCELED" {
+                stop(s, why: nil)
+            } else if let tr = p["terminationReason"] as? String,
+                      ["ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"].contains(tr) {
+                let err = (p["error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                stop(s, why: err ?? TranscriptWatch.reason(tr.lowercased()))
+            } else {
+                s.state = .done
+                s.seen = false
+            }
         case "StopFailure":
             let error = p["error"] as? String ?? "unknown"
             if error == "rate_limit" || error == "billing_error" { limit(s) } else { stop(s, why: TranscriptWatch.reason(error)) }
@@ -257,8 +282,8 @@ final class SessionStore {
             default: s.state = .idle
             }
         default: // PreToolUse, PostToolUse, SubagentStart, PreCompact, ...
-            if let tool = p["tool_name"] as? String {
-                s.setAction(Self.describe(tool, p["tool_input"]), running: event == "PreToolUse")
+            if let tool = toolName {
+                s.setAction(Self.describe(tool, toolInput), running: event == "PreToolUse")
             }
             if !pending.contains(where: { $0.session === s }) { s.state = .working }
         }
@@ -553,26 +578,31 @@ final class SessionStore {
 
     static func describe(_ tool: String, _ input: Any?) -> String {
         let d = input as? [String: Any] ?? [:]
-        let file = (d["file_path"] as? String ?? d["path"] as? String).map { ($0 as NSString).lastPathComponent }
+        let file = (d["file_path"] as? String ?? d["path"] as? String ?? d["Path"] as? String).map { ($0 as NSString).lastPathComponent }
         switch tool {
-        case "Bash", "shell", "exec_command", "local_shell":
-            if let desc = d["description"] as? String, !desc.isEmpty { return desc }
+        case "Bash", "shell", "exec_command", "local_shell", "run_command":
+            if let desc = d["description"] as? String ?? d["toolSummary"] as? String, !desc.isEmpty { return desc }
             return "Running " + firstLine(summarize(input))
-        case "Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch": return "Editing " + (file ?? "files")
-        case "Read": return "Reading " + (file ?? "files")
-        case "Grep", "Glob": return "Searching the code"
-        case "WebFetch", "WebSearch", "web_search": return "Browsing the web"
-        case "Task", "Agent": return (d["description"] as? String).map { "Subagent: " + $0 } ?? "Delegating to a subagent"
-        case "TodoWrite", "update_plan", "TaskCreate", "TaskUpdate", "TaskList", "ExitPlanMode", "EnterPlanMode": return "Planning"
+        case "Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch", "edit_file", "write_file", "multi_edit_file":
+            return "Editing " + (file ?? "files")
+        case "Read", "read_file", "view_file": return "Reading " + (file ?? "files")
+        case "Grep", "Glob", "grep_search", "find_by_name", "list_dir": return "Searching the code"
+        case "WebFetch", "WebSearch", "web_search", "search_web", "read_url_content": return "Browsing the web"
+        case "Task", "Agent", "invoke_subagent":
+            return (d["description"] as? String ?? d["Role"] as? String).map { "Subagent: " + $0 } ?? "Delegating to a subagent"
+        case "TodoWrite", "update_plan", "update_steps", "TaskCreate", "TaskUpdate", "TaskList", "ExitPlanMode", "EnterPlanMode": return "Planning"
         case "Skill": return (d["skill"] as? String).map { "Using the \($0) skill" } ?? "Using a skill"
-        case "AskUserQuestion": return "Asking you"
-        default: return tool.hasPrefix("mcp__") ? "Using " + (tool.split(separator: "_").dropFirst(2).first.map(String.init) ?? "a tool") : tool
+        case "AskUserQuestion", "ask_question": return "Asking you"
+        case "run_workflow": return (d["Description"] as? String).map { firstLine($0) } ?? "Running workflow"
+        default:
+            if tool.hasPrefix("browser_") { return "Using the browser" }
+            return tool.hasPrefix("mcp__") ? "Using " + (tool.split(separator: "_").dropFirst(2).first.map(String.init) ?? "a tool") : tool
         }
     }
 
     static func summarize(_ input: Any?) -> String {
         guard let d = input as? [String: Any] else { return "" }
-        for k in ["command", "cmd", "file_path", "path", "url", "pattern"] {
+        for k in ["command", "cmd", "CommandLine", "file_path", "path", "Path", "url", "pattern", "query"] {
             if let v = d[k] as? String { return v }
             if let v = d[k] as? [String] { return v.joined(separator: " ") }
         }
