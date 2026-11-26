@@ -115,11 +115,15 @@ final class TrayView: NSView {
         return f.string(from: d)
     }
 
-    /// Five-hour usage, plus the binding window when it differs; compact, the binding one alone.
+    /// Five-hour usage, plus the binding window when it differs; compact, one window: the five-hour
+    /// one, unless another is binding and near its limit.
     private static func usageLabel(_ u: Usage, compact: Bool = false) -> NSTextField {
         let fiveHour = u.windows.first { $0.label == "5h" }
-        var windows = compact ? [] : fiveHour.map { [$0] } ?? []
-        if compact || fiveHour?.label != u.binding.label { windows.append(u.binding) }
+        var windows = fiveHour.map { [$0] } ?? []
+        if fiveHour?.label != u.binding.label && (!compact || fiveHour == nil || u.binding.used >= 85) {
+            if compact { windows.removeAll() }
+            windows.append(u.binding)
+        }
         let used = windows.map(\.used).max() ?? 0
         let t = label(8.5, .medium, mono: true)
         t.textColor = used >= 100 ? .systemRed : used >= 85 ? .systemOrange : NSColor(white: 1, alpha: 0.38)
