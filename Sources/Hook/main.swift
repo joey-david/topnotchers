@@ -78,20 +78,72 @@ func finish() -> Never {
     exit(0)
 }
 
-let path = (env["TOPNOTCHERS_HOME"] ?? NSHomeDirectory() + "/.topnotchers") + "/topnotchers.sock"
-let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+let home = env["TOPNOTCHERS_HOME"] ?? NSHomeDirectory() + "/.topnotchers"
+let path = home + "/topnotchers.sock"
+
+func connectSocket(_ path: String) -> Int32 {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return -1 }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+        let bytes = Array(path.utf8.prefix(buf.count - 1))
+        buf.copyBytes(from: bytes)
+        buf[bytes.count] = 0
+    }
+    let rc = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    if rc == 0 { return fd }
+    close(fd)
+    return -1
+}
+
+func findApp() -> String? {
+    let fm = FileManager.default
+    return [NSHomeDirectory() + "/Applications/Topnotchers.app", "/Applications/Topnotchers.app"]
+        .first { fm.fileExists(atPath: $0) }
+}
+
+func launchApp(_ appPath: String) {
+    // Throttle parallel hooks from spawning `open` simultaneously.
+    let stamp = home + "/.autostart"
+    let now = Date().timeIntervalSince1970
+    if let attrs = try? FileManager.default.attributesOfItem(atPath: stamp),
+       let mtime = attrs[.modificationDate] as? Date,
+       now - mtime.timeIntervalSince1970 < 5 {
+        return
+    }
+    FileManager.default.createFile(atPath: stamp, contents: nil)
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    p.arguments = ["-g", "-a", appPath]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try? p.run()
+}
+
+let payloadDict = payload as? [String: Any]
+let hookEvent = payloadDict?["hook_event_name"] as? String
+    ?? payloadDict?["hookEventName"] as? String
+    ?? event
+let shouldAutostart = env["TOPNOTCHERS_HOME"] == nil
+    && env["TOPNOTCHERS_NO_AUTOSTART"] == nil
+    && (hookEvent == "SessionStart" || hookEvent == "UserPromptSubmit" || hookEvent == "PreInvocation"
+        || (emit && state != "end"))
+
+var fd = connectSocket(path)
+if fd < 0, shouldAutostart, let appPath = findApp() {
+    launchApp(appPath)
+    for _ in 0..<30 {
+        usleep(50_000)
+        fd = connectSocket(path)
+        if fd >= 0 { break }
+    }
+}
 guard fd >= 0 else { finish() }
-var addr = sockaddr_un()
-addr.sun_family = sa_family_t(AF_UNIX)
-withUnsafeMutableBytes(of: &addr.sun_path) { buf in
-    let bytes = Array(path.utf8.prefix(buf.count - 1))
-    buf.copyBytes(from: bytes)
-    buf[bytes.count] = 0
-}
-let connected = withUnsafePointer(to: &addr) {
-    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-}
-guard connected == 0 else { finish() }
 var one: Int32 = 1
 setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 
