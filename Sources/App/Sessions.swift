@@ -1,4 +1,5 @@
 import AppKit
+import SQLite3
 
 enum AgentState: Int, Codable, Comparable {
     // Raw values are saved in sessions.json; urgency is `rank`.
@@ -184,12 +185,13 @@ final class SessionStore {
         // The bare PreToolUse hook fires for AskUserQuestion too, beside the waiting one that shows it.
         if event == "PreToolUse", msg["wait"] as? Bool != true, toolName == "AskUserQuestion" { return conn.respond("") }
 
-        if event == "SessionEnd" || emitted == "end" {
+        if event == "SessionEnd" || event == "SubagentStop" || emitted == "end" {
             remove(key)
             conn.respond("")
             return changed()
         }
 
+        let isNew = sessions[key] == nil
         let s = sessions[key] ?? Session(agent: agent, id: sid, pid: pid)
         sessions[key] = s
         if let meta = pendingMeta.removeValue(forKey: key) {
@@ -197,6 +199,11 @@ final class SessionStore {
             // Its hooks come from the shared daemon like a terminal's, so tie it to the app instead
             // of a terminal `codex`, and only show it once it has been given work.
             if meta.app { s.bundle = Focus.chatgpt; s.hosted = true }
+        }
+        if agent == "antigravity", s.parent == nil, isNew || s.prompt == nil {
+            let meta = Self.antigravityMeta(sid)
+            if let parent = meta.parent { s.parent = parent }
+            if s.prompt == nil, let title = meta.title { s.prompt = title }
         }
         if let parent = s.parent, let owner = sessions[agent + "/" + parent] {
             s.terminalID = owner.terminalID
@@ -257,6 +264,12 @@ final class SessionStore {
             }
         case "Stop", "Interrupt":
             s.toolRunning = nil
+            // Subagents share their parent's process, so once their turn ends they are done.
+            if s.parent != nil {
+                remove(key)
+                conn.respond("")
+                return changed()
+            }
             if let tr = p["terminationReason"] as? String, tr == "USER_CANCELED" {
                 stop(s, why: nil)
             } else if let tr = p["terminationReason"] as? String,
@@ -392,6 +405,9 @@ final class SessionStore {
         guard let s = sessions.removeValue(forKey: key) else { return }
         watches.removeValue(forKey: key)
         dropPending(s)
+        // Drop any child subagents that belonged to this session.
+        let children = sessions.values.filter { $0.agent == s.agent && $0.parent == s.id }.map(\.key)
+        for child in children { remove(child) }
     }
 
     private func dropPending(_ s: Session) {
@@ -488,6 +504,13 @@ final class SessionStore {
             // Whatever it was doing, we missed it; the next event corrects this.
             if ![.done, .interrupted, .limited].contains(s.state) { s.state = .idle }
             if s.hosted == nil { s.hosted = Procs.isBackgroundHosted(s.pid) }
+            if s.agent == "antigravity" {
+                let meta = Self.antigravityMeta(s.id)
+                if s.parent == nil, let parent = meta.parent { s.parent = parent }
+                if s.prompt == nil, let title = meta.title { s.prompt = title }
+                if s.parent != nil && !meta.running { continue }
+            }
+            if s.parent != nil && ![.working, .question].contains(s.state) { continue }
             sessions[s.key] = s
         }
         // Daemon-hosted sessions from before: keep only those whose terminal client still runs.
@@ -569,6 +592,34 @@ final class SessionStore {
             return text[r].split(separator: "\"").dropFirst(2).first.map(String.init)
         }
         return (field("thread_source"), field("parent_thread_id"), field("originator")?.lowercased().contains("desktop") == true)
+    }
+
+    /// Antigravity stores subagent parentage and run status in its local SQLite summary DB.
+    static func antigravityMeta(_ id: String) -> (parent: String?, title: String?, running: Bool) {
+        let dbPath = NSHomeDirectory() + "/.gemini/antigravity-cli/conversation_summaries.db"
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return (nil, nil, false)
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 100)
+        var stmt: OpaquePointer?
+        let sql = "SELECT parent_conversation_id, title, status FROM conversation_summaries WHERE conversation_id = ? LIMIT 1"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return (nil, nil, false) }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, id, -1, transient)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return (nil, nil, false) }
+        func col(_ i: Int32) -> String? {
+            guard let c = sqlite3_column_text(stmt, i) else { return nil }
+            let s = String(cString: c).trimmingCharacters(in: .whitespacesAndNewlines)
+            return s.isEmpty ? nil : s
+        }
+        let parent = col(0)
+        let title = col(1)
+        let running = col(2) == "CASCADE_RUN_STATUS_RUNNING"
+        return (parent, title, running)
     }
 
     static func firstLine(_ text: String) -> String {

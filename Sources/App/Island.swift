@@ -60,6 +60,7 @@ final class IslandController: NSObject {
     private let trayMasks: [Side: CAShapeLayer] = [.left: CAShapeLayer(), .right: CAShapeLayer()]
     private let slotLayer = CALayer()
     private var slots: [String: Slot] = [:]
+    private var subTiles: [String: CALayer] = [:]
     private var hits: [String: CGRect] = [:]
     private var wings: [Side: CGRect] = [:]
     private var trayRects: [Side: CGRect] = [:]
@@ -191,6 +192,8 @@ final class IslandController: NSObject {
         fitWindow(tall: store.pending.first != nil)
         for s in slots.values { s.layer.removeFromSuperlayer() }
         slots.removeAll()
+        for t in subTiles.values { t.removeFromSuperlayer() }
+        subTiles.removeAll()
         collapse()
     }
 
@@ -229,6 +232,8 @@ final class IslandController: NSObject {
     func reload() {
         for s in slots.values { s.layer.removeFromSuperlayer() }
         slots.removeAll()
+        for t in subTiles.values { t.removeFromSuperlayer() }
+        subTiles.removeAll()
         trayKey = ""
         render(animated: false)
     }
@@ -252,20 +257,33 @@ final class IslandController: NSObject {
         if openSide.map({ sides[$0]!.isEmpty }) ?? false { openSide = nil }
 
         // Collapsed wings: bodies sit in a row, popping out from under the notch.
+        // Active subagents share a single fixed-size tile (one-agent-regular width) beside their agent.
         var targets: [String: (center: CGPoint, scale: CGFloat)] = [:]
+        var subTileRects: [String: CGRect] = [:]
         hits = [:]
         let cy = notch.midY
         var edges: [Side: CGFloat] = [:]
         for side in [Side.left, .right] {
             let dir: CGFloat = side == .left ? -1 : 1
             var x = side == .left ? notch.minX - pad : notch.maxX + pad
-            for (a, sum) in sides[side]! {
+            for (a, _) in sides[side]! {
                 let sp = SpriteLibrary.sprite(for: a)
                 let w = (bodyH * sp.weight * sp.bodyAspect).rounded()
-                // Extra sessions tuck in behind the front mascot, a few points each.
-                let gw = w + CGFloat(min(sum.count, maxStack) - 1) * stackStep
+                let ss = store.sessions(of: a.id)
+                let mainCount = ss.filter { $0.parent == nil }.count
+                let subCount = ss.count - mainCount
+                // Extra top-level sessions tuck in behind the front mascot, a few points each.
+                let mainW = mainCount > 0 ? w + CGFloat(min(mainCount, maxStack) - 1) * stackStep : 0
+                let subGap: CGFloat = mainCount > 0 && subCount > 0 ? 6 : 0
+                let tileW: CGFloat = subCount > 0 ? w : 0
+                let gw = mainW + subGap + tileW
                 let cx = x + dir * w / 2
                 targets[a.id] = (CGPoint(x: cx, y: cy), 1)
+                if subCount > 0 {
+                    let tileH = max(bodyH, notch.height - 6)
+                    let tcx = x + dir * (mainW + subGap + tileW / 2)
+                    subTileRects[a.id] = CGRect(x: tcx - tileW / 2, y: cy - tileH / 2, width: tileW, height: tileH)
+                }
                 hits[a.id] = CGRect(x: min(x, x + dir * gw) - gap / 2, y: notch.minY, width: gw + gap, height: notch.height)
                 x += dir * (gw + gap)
             }
@@ -367,9 +385,10 @@ final class IslandController: NSObject {
             }
         }
 
-        // One mascot per session: the most urgent in front, the rest stacked behind it; on an open
-        // side each stands in its own zone, the hovered one lit.
+        // One mascot per session: top-level sessions stack as usual, while active subagents pack
+        // into a fixed one-agent-sized tile beside them; on an open side each fans out into its own zone.
         var live = Set<String>()
+        var liveTiles = Set<String>()
         for side in [Side.left, .right] {
             let dir: CGFloat = side == .left ? -1 : 1
             let open = side == openSide
@@ -377,7 +396,46 @@ final class IslandController: NSObject {
                 let t = targets[a.id]!
                 let sprite = SpriteLibrary.sprite(for: a)
                 let ss = store.sessions(of: a.id)
-                for (k, s) in (open ? ss : Array(ss.prefix(maxStack))).enumerated() {
+                let main = ss.filter { $0.parent == nil }
+                let subs = ss.filter { $0.parent != nil }
+                let shown: [Session] = open ? ss : Array(main.prefix(maxStack)) + Array(subs.prefix(9))
+                if !open, let tileRect = subTileRects[a.id], !subs.isEmpty {
+                    liveTiles.insert(a.id)
+                    let tile: CALayer
+                    if let old = subTiles[a.id] {
+                        tile = old
+                    } else {
+                        tile = CALayer()
+                        tile.cornerRadius = 5
+                        tile.backgroundColor = NSColor(white: 1, alpha: 0.08).cgColor
+                        tile.borderColor = NSColor(white: 1, alpha: 0.14).cgColor
+                        tile.borderWidth = 0.5
+                        tile.zPosition = -10
+                        tile.opacity = 0
+                        tile.bounds = CGRect(origin: .zero, size: tileRect.size)
+                        tile.position = behindNotch(sprite, left: side == .left)
+                        slotLayer.addSublayer(tile)
+                        subTiles[a.id] = tile
+                    }
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    tile.bounds = CGRect(origin: .zero, size: tileRect.size)
+                    CATransaction.commit()
+                    move(tile, to: CGPoint(x: tileRect.midX, y: tileRect.midY), animated: animated)
+                    fade(tile, to: 1, animated: animated)
+                }
+                let subShown = Array(subs.prefix(9))
+                let subGrid: (cols: Int, rows: Int) = {
+                    switch subShown.count {
+                    case 0, 1: return (1, 1)
+                    case 2: return (2, 1)
+                    case 3, 4: return (2, 2)
+                    case 5, 6: return (3, 2)
+                    default: return (3, 3)
+                    }
+                }()
+                var mainIdx = 0, subIdx = 0
+                for s in shown {
                     live.insert(s.key)
                     let slot: Slot
                     if let old = slots[s.key], !old.leaving {
@@ -407,6 +465,31 @@ final class IslandController: NSObject {
                         apply(slot, store.displayState(s), front: true)
                         continue
                     }
+                    if s.parent != nil, let tileRect = subTileRects[a.id] {
+                        let j = subIdx
+                        subIdx += 1
+                        let col = j % subGrid.cols
+                        let row = j / subGrid.cols
+                        let cellW = (tileRect.width - 4) / CGFloat(subGrid.cols)
+                        let cellH = (tileRect.height - 4) / CGFloat(subGrid.rows)
+                        let baseW = max(1, bodyH * sprite.weight * sprite.bodyAspect)
+                        let baseH = max(1, bodyH * sprite.weight)
+                        let sc = min(0.58, min(cellW / baseW, cellH / baseH) * 0.92)
+                        let pos = CGPoint(x: tileRect.minX + 2 + (CGFloat(col) + 0.5) * cellW,
+                                          y: tileRect.maxY - 2 - (CGFloat(row) + 0.5) * cellH)
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        slot.layer.zPosition = 0
+                        CATransaction.commit()
+                        let st = store.displayState(s)
+                        fade(slot.layer, to: 0.92, animated: animated)
+                        move(slot.layer, to: pos, animated: animated)
+                        scale(slot.layer, to: sc, animated: animated)
+                        apply(slot, st, front: st == .question)
+                        continue
+                    }
+                    let k = mainIdx
+                    mainIdx += 1
                     let back = CGFloat(k)
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
@@ -418,6 +501,9 @@ final class IslandController: NSObject {
                     apply(slot, store.displayState(s), front: k == 0)
                 }
             }
+        }
+        for (id, tile) in subTiles where !liveTiles.contains(id) {
+            fade(tile, to: 0, animated: animated)
         }
         for (id, slot) in slots where !live.contains(id) && !slot.leaving {
             slot.leaving = true
